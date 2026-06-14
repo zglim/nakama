@@ -163,35 +163,42 @@ func (si *LocalStorageIndex) Write(ctx context.Context, objects []*api.StorageOb
 
 		si.metrics.GaugeStorageIndexEntries(idx.Name, float64(count))
 
-		// Apply eviction strategy if size of index is +10% than max size
-		if count > uint64(float32(idx.MaxEntries)*(1.1)) {
-			deleteCount := int(count - uint64(idx.MaxEntries))
-			req := bluge.NewTopNSearch(deleteCount, bluge.NewMatchAllQuery())
-			req.SortBy([]string{"update_time"})
-
-			results, err := reader.Search(ctx, req)
-			if err != nil {
-				si.logger.Error("Failed to evict storage index documents", zap.String("index_name", idx.Name))
-				continue
-			}
-
-			ids, err := si.queryMatchesToDocumentIds(results)
-			if err != nil {
-				si.logger.Error("Failed to get query results document ids", zap.Error(err))
-				continue
-			}
-
-			evictBatch := bluge.NewBatch()
-			for _, docID := range ids {
-				evictBatch.Delete(bluge.Identifier(docID))
-			}
-			if err = idx.Index.Batch(evictBatch); err != nil {
-				si.logger.Error("Failed to update index", zap.String("index_name", idx.Name), zap.Error(err))
-			}
-		}
+		si.evictExcessEntries(ctx, idx, reader, count)
 	}
 
 	return updates, deletes
+}
+
+// evictExcessEntries removes the oldest entries from an index when its size
+// exceeds 110% of the configured maximum, bringing it back to MaxEntries.
+func (si *LocalStorageIndex) evictExcessEntries(ctx context.Context, idx *storageIndex, reader *bluge.Reader, count uint64) {
+	if count <= uint64(float32(idx.MaxEntries)*(1.1)) {
+		return
+	}
+
+	deleteCount := int(count - uint64(idx.MaxEntries))
+	req := bluge.NewTopNSearch(deleteCount, bluge.NewMatchAllQuery())
+	req.SortBy([]string{"update_time"})
+
+	results, err := reader.Search(ctx, req)
+	if err != nil {
+		si.logger.Error("Failed to evict storage index documents", zap.String("index_name", idx.Name))
+		return
+	}
+
+	ids, err := si.queryMatchesToDocumentIds(results)
+	if err != nil {
+		si.logger.Error("Failed to get query results document ids", zap.Error(err))
+		return
+	}
+
+	evictBatch := bluge.NewBatch()
+	for _, docID := range ids {
+		evictBatch.Delete(bluge.Identifier(docID))
+	}
+	if err = idx.Index.Batch(evictBatch); err != nil {
+		si.logger.Error("Failed to update index", zap.String("index_name", idx.Name), zap.Error(err))
+	}
 }
 
 func (si *LocalStorageIndex) Delete(ctx context.Context, objects StorageOpDeletes) (deletes int) {
@@ -234,6 +241,113 @@ type indexListCursor struct {
 	Order  []string
 }
 
+func (si *LocalStorageIndex) decodeCursor(cursor, query string, limit int, order []string) (*indexListCursor, error) {
+	idxCursor := &indexListCursor{}
+	cb, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		si.logger.Error("Could not base64 decode storage index cursor.", zap.String("cursor", cursor))
+		return nil, errors.New("invalid cursor")
+	}
+	if err := gob.NewDecoder(bytes.NewReader(cb)).Decode(idxCursor); err != nil {
+		si.logger.Error("Could not decode storage index cursor.", zap.String("cursor", cursor))
+		return nil, errors.New("invalid cursor")
+	}
+
+	if query != idxCursor.Query {
+		return nil, fmt.Errorf("invalid cursor: query mismatch")
+	}
+	if limit != idxCursor.Limit {
+		return nil, fmt.Errorf("invalid cursor: limit mismatch")
+	}
+	if !slices.Equal(order, idxCursor.Order) {
+		return nil, fmt.Errorf("invalid cursor: order mismatch")
+	}
+
+	return idxCursor, nil
+}
+
+func (si *LocalStorageIndex) encodeCursor(query string, offset, limit int, order []string) (string, error) {
+	newIdxCursor := &indexListCursor{
+		Query:  query,
+		Offset: offset + limit,
+		Limit:  limit,
+		Order:  order,
+	}
+	cursorBuf := new(bytes.Buffer)
+	if err := gob.NewEncoder(cursorBuf).Encode(newIdxCursor); err != nil {
+		si.logger.Error("Failed to create new cursor.", zap.Error(err))
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(cursorBuf.Bytes()), nil
+}
+
+// indexResultsToStorageObjects converts index results directly to StorageObjects,
+// filtering by caller permissions. Used when the index is configured with indexOnly=true.
+func (si *LocalStorageIndex) indexResultsToStorageObjects(indexResults []*indexResult, callerID uuid.UUID) []*api.StorageObject {
+	objects := make([]*api.StorageObject, 0, len(indexResults))
+	for _, idxResult := range indexResults {
+		if callerID != uuid.Nil && !(idxResult.Read == 2 || idxResult.UserID == callerID.String()) {
+			continue
+		}
+
+		objects = append(objects, &api.StorageObject{
+			Collection:      idxResult.Collection,
+			Key:             idxResult.Key,
+			UserId:          idxResult.UserID,
+			Value:           idxResult.Value,
+			Version:         idxResult.Version,
+			PermissionRead:  idxResult.Read,
+			PermissionWrite: idxResult.Write,
+			CreateTime:      timestamppb.New(idxResult.CreateTime),
+			UpdateTime:      timestamppb.New(idxResult.UpdateTime),
+		})
+	}
+	return objects
+}
+
+// fetchSortAndReindex reads storage objects from the database, sorts them to match the
+// index result ordering, and triggers a reindex for any objects whose version has drifted.
+func (si *LocalStorageIndex) fetchSortAndReindex(ctx context.Context, indexResults []*indexResult, callerID uuid.UUID) (*api.StorageObjects, error) {
+	storageReads := make([]*api.ReadStorageObjectId, 0, len(indexResults))
+	for _, idxResult := range indexResults {
+		storageReads = append(storageReads, &api.ReadStorageObjectId{
+			Collection: idxResult.Collection,
+			Key:        idxResult.Key,
+			UserId:     idxResult.UserID,
+		})
+	}
+
+	objects, err := StorageReadObjects(ctx, si.logger, si.db, callerID, storageReads)
+	if err != nil {
+		return nil, err
+	}
+
+	// Sort the objects read from the db according to the results from the index as StorageReadObjects does not guarantee ordering of the results
+	objectIdToIdx := make(map[string]int, len(objects.Objects))
+	for i, o := range objects.Objects {
+		objectIdToIdx[string(si.storageIndexDocumentId(o.Collection, o.Key, o.UserId))] = i
+	}
+
+	sortedObjects := make([]*api.StorageObject, 0, len(objects.Objects))
+	staleIndexedObjects := make([]*api.StorageObject, 0)
+	for _, r := range indexResults {
+		if index, ok := objectIdToIdx[string(si.storageIndexDocumentId(r.Collection, r.Key, r.UserID))]; ok {
+			dbObj := objects.Objects[index]
+			sortedObjects = append(sortedObjects, dbObj)
+			if dbObj.Version != r.Version {
+				staleIndexedObjects = append(staleIndexedObjects, dbObj)
+			}
+		}
+	}
+
+	if len(staleIndexedObjects) > 0 {
+		si.Write(ctx, staleIndexedObjects)
+	}
+
+	objects.Objects = sortedObjects
+	return objects, nil
+}
+
 func (si *LocalStorageIndex) List(ctx context.Context, callerID uuid.UUID, indexName, query string, limit int, order []string, cursor string) (*api.StorageObjects, string, error) {
 	idx, found := si.indexByName[indexName]
 	if !found {
@@ -250,25 +364,10 @@ func (si *LocalStorageIndex) List(ctx context.Context, callerID uuid.UUID, index
 
 	var idxCursor *indexListCursor
 	if cursor != "" {
-		idxCursor = &indexListCursor{}
-		cb, err := base64.RawURLEncoding.DecodeString(cursor)
+		var err error
+		idxCursor, err = si.decodeCursor(cursor, query, limit, order)
 		if err != nil {
-			si.logger.Error("Could not base64 decode notification cursor.", zap.String("cursor", cursor))
-			return nil, "", errors.New("invalid cursor")
-		}
-		if err := gob.NewDecoder(bytes.NewReader(cb)).Decode(idxCursor); err != nil {
-			si.logger.Error("Could not decode notification cursor.", zap.String("cursor", cursor))
-			return nil, "", errors.New("invalid cursor")
-		}
-
-		if query != idxCursor.Query {
-			return nil, "", fmt.Errorf("invalid cursor: query mismatch")
-		}
-		if limit != idxCursor.Limit {
-			return nil, "", fmt.Errorf("invalid cursor: limit mismatch")
-		}
-		if !slices.Equal(order, idxCursor.Order) {
-			return nil, "", fmt.Errorf("invalid cursor: order mismatch")
+			return nil, "", err
 		}
 	}
 
@@ -314,18 +413,10 @@ func (si *LocalStorageIndex) List(ctx context.Context, callerID uuid.UUID, index
 		if idxCursor != nil {
 			offset = idxCursor.Offset
 		}
-		newIdxCursor := &indexListCursor{
-			Query:  query,
-			Offset: offset + limit,
-			Limit:  limit,
-			Order:  order,
-		}
-		cursorBuf := new(bytes.Buffer)
-		if err := gob.NewEncoder(cursorBuf).Encode(newIdxCursor); err != nil {
-			si.logger.Error("Failed to create new cursor.", zap.Error(err))
+		newCursor, err = si.encodeCursor(query, offset, limit, order)
+		if err != nil {
 			return nil, "", err
 		}
-		newCursor = base64.RawURLEncoding.EncodeToString(cursorBuf.Bytes())
 	}
 
 	if len(indexResults) == 0 {
@@ -333,68 +424,14 @@ func (si *LocalStorageIndex) List(ctx context.Context, callerID uuid.UUID, index
 	}
 
 	if !si.config.DisableIndexOnly && idx.IndexOnly {
-		objects := make([]*api.StorageObject, 0, len(indexResults))
-		for _, idxResult := range indexResults {
-			if callerID != uuid.Nil && !(idxResult.Read == 2 || idxResult.UserID == callerID.String()) {
-				continue
-			}
-
-			objects = append(objects, &api.StorageObject{
-				Collection:      idxResult.Collection,
-				Key:             idxResult.Key,
-				UserId:          idxResult.UserID,
-				Value:           idxResult.Value,
-				Version:         idxResult.Version,
-				PermissionRead:  idxResult.Read,
-				PermissionWrite: idxResult.Write,
-				CreateTime:      timestamppb.New(idxResult.CreateTime),
-				UpdateTime:      timestamppb.New(idxResult.UpdateTime),
-			})
-		}
-
+		objects := si.indexResultsToStorageObjects(indexResults, callerID)
 		return &api.StorageObjects{Objects: objects}, newCursor, nil
 	}
 
-	storageReads := make([]*api.ReadStorageObjectId, 0, len(indexResults))
-	for _, idxResult := range indexResults {
-		storageReads = append(storageReads, &api.ReadStorageObjectId{
-			Collection: idxResult.Collection,
-			Key:        idxResult.Key,
-			UserId:     idxResult.UserID,
-		})
-	}
-
-	objects, err := StorageReadObjects(ctx, si.logger, si.db, callerID, storageReads)
+	objects, err := si.fetchSortAndReindex(ctx, indexResults, callerID)
 	if err != nil {
 		return nil, "", err
 	}
-
-	// Sort the objects read from the db according to the results from the index as StorageReadObjects does not guarantee ordering of the results
-	objectIdToIdx := make(map[string]int, len(objects.Objects))
-	for i, o := range objects.Objects {
-		// Map storage object to its current index.
-		objectIdToIdx[string(si.storageIndexDocumentId(o.Collection, o.Key, o.UserId))] = i
-	}
-
-	sortedObjects := make([]*api.StorageObject, 0, len(objects.Objects))
-	staleIndexedObjects := make([]*api.StorageObject, 0)
-	for _, r := range indexResults {
-		if index, ok := objectIdToIdx[string(si.storageIndexDocumentId(r.Collection, r.Key, r.UserID))]; ok {
-			dbObj := objects.Objects[index]
-			sortedObjects = append(sortedObjects, dbObj)
-			if dbObj.Version != r.Version {
-				// Recheck version mismatch with db to reindex if needed.
-				staleIndexedObjects = append(staleIndexedObjects, dbObj)
-			}
-		}
-	}
-
-	if len(staleIndexedObjects) > 0 {
-		// Reindex potentially stale indexed objects.
-		si.Write(ctx, staleIndexedObjects)
-	}
-
-	objects.Objects = sortedObjects
 
 	return objects, newCursor, nil
 }
@@ -743,4 +780,25 @@ func (si *LocalStorageIndex) storageIndexDocumentId(collection, key, userID stri
 	id := fmt.Sprintf("%s.%s.%s", collection, key, userID)
 
 	return bluge.Identifier(id)
+}
+
+// storageIndexWrite converts completed write operations and their acks into
+// StorageObjects suitable for indexing, then updates the index.
+func storageIndexWrite(ctx context.Context, storageIndex StorageIndex, ops StorageOpWrites, acks []*api.StorageObjectAck) {
+	sw := make([]*api.StorageObject, 0, len(ops))
+	for i, o := range ops {
+		sw = append(sw, &api.StorageObject{
+			Collection:      o.Object.Collection,
+			Key:             o.Object.Key,
+			UserId:          o.OwnerID,
+			Value:           o.Object.Value,
+			Version:         acks[i].Version,
+			PermissionRead:  o.Object.PermissionRead.GetValue(),
+			PermissionWrite: o.Object.PermissionRead.GetValue(),
+			CreateTime:      acks[i].CreateTime,
+			UpdateTime:      acks[i].UpdateTime,
+		})
+	}
+
+	storageIndex.Write(ctx, sw)
 }

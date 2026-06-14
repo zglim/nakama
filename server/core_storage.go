@@ -896,22 +896,3 @@ func storageDeleteObjects(ctx context.Context, logger *zap.Logger, tx pgx.Tx, au
 
 	return nil
 }
-
-func storageIndexWrite(ctx context.Context, storageIndex StorageIndex, ops StorageOpWrites, acks []*api.StorageObjectAck) {
-	sw := make([]*api.StorageObject, 0, len(ops))
-	for i, o := range ops {
-		sw = append(sw, &api.StorageObject{
-			Collection:      o.Object.Collection,
-			Key:             o.Object.Key,
-			UserId:          o.OwnerID,
-			Value:           o.Object.Value,
-			Version:         acks[i].Version,
-			PermissionRead:  o.Object.PermissionRead.GetValue(),
-			PermissionWrite: o.Object.PermissionRead.GetValue(),
-			CreateTime:      acks[i].CreateTime,
-			UpdateTime:      acks[i].UpdateTime,
-		})
-	}
-
-	storageIndex.Write(ctx, sw)
-}
