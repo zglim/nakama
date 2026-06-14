@@ -23,7 +23,6 @@ import (
 	"github.com/heroiclabs/nakama-common/rtapi"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/proto"
 )
 
 type statusEvent struct {
@@ -124,52 +123,12 @@ func NewLocalStatusRegistry(logger *zap.Logger, config Config, sessionRegistry S
 				}
 				s.RUnlock()
 
-				// Prepare payload variables but do not initialize until we hit a session that needs them to avoid unnecessary work.
-				var payloadProtobuf []byte
-				var payloadJSON []byte
 				envelope := &rtapi.Envelope{Message: &rtapi.Envelope_StatusPresenceEvent{StatusPresenceEvent: &rtapi.StatusPresenceEvent{
 					Joins:  e.joins,
 					Leaves: e.leaves,
 				}}}
 
-				// Deliver event.
-				for _, sessionID := range sessionIDs {
-					session := s.sessionRegistry.Get(sessionID)
-					if session == nil {
-						s.logger.Debug("Could not deliver status event, no session", zap.String("sid", sessionID.String()))
-						continue
-					}
-
-					var err error
-					switch session.Format() {
-					case SessionFormatProtobuf:
-						if payloadProtobuf == nil {
-							// Marshal the payload now that we know this format is needed.
-							payloadProtobuf, err = proto.Marshal(envelope)
-							if err != nil {
-								s.logger.Error("Could not marshal status event", zap.Error(err))
-								return
-							}
-						}
-						err = session.SendBytes(payloadProtobuf, true)
-					case SessionFormatJson:
-						fallthrough
-					default:
-						if payloadJSON == nil {
-							// Marshal the payload now that we know this format is needed.
-							if buf, err := s.protojsonMarshaler.Marshal(envelope); err == nil {
-								payloadJSON = buf
-							} else {
-								s.logger.Error("Could not marshal status event", zap.Error(err))
-								return
-							}
-						}
-						err = session.SendBytes(payloadJSON, true)
-					}
-					if err != nil {
-						s.logger.Error("Failed to deliver status event", zap.String("sid", sessionID.String()), zap.Error(err))
-					}
-				}
+				deliverEnvelopeToSessions(s.logger, s.sessionRegistry, s.protojsonMarshaler, envelope, sessionIDs)
 			}
 		}
 	}()

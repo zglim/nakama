@@ -461,24 +461,7 @@ func (s *sessionWS) Close(msg string, reason runtime.PresenceReason, envelopes .
 	}
 
 	// When connection close originates internally in the session, ensure cleanup of external resources and references.
-	if err := s.matchmaker.RemoveSessionAll(s.id.String()); err != nil {
-		s.logger.Warn("Failed to remove all matchmaking tickets", zap.Error(err))
-	}
-	if s.logger.Core().Enabled(zap.DebugLevel) {
-		s.logger.Info("Cleaned up closed connection matchmaker")
-	}
-	s.tracker.UntrackAll(s.id, reason)
-	if s.logger.Core().Enabled(zap.DebugLevel) {
-		s.logger.Info("Cleaned up closed connection tracker")
-	}
-	s.statusRegistry.UnfollowAll(s.id)
-	if s.logger.Core().Enabled(zap.DebugLevel) {
-		s.logger.Info("Cleaned up closed connection status registry")
-	}
-	s.sessionRegistry.Remove(s.id)
-	if s.logger.Core().Enabled(zap.DebugLevel) {
-		s.logger.Info("Cleaned up closed connection session registry")
-	}
+	cleanupSessionResources(s.logger, s.id, s.matchmaker, s.tracker, s.statusRegistry, s.sessionRegistry, reason)
 
 	// Clean up internals.
 	s.pingTimer.Stop()

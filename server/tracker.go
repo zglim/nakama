@@ -27,7 +27,6 @@ import (
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -399,34 +398,14 @@ func (t *LocalTracker) Untrack(sessionID uuid.UUID, stream PresenceStream, userI
 
 	// Update the tracking for session.
 	if len(bySession) == 1 {
-		// This was the only presence for the session, discard the whole list.
 		delete(t.presencesBySession, sessionID)
 	} else {
-		// There were other presences for the session, drop just this one.
 		delete(bySession, pc)
 	}
 	t.count.Dec()
 
 	// Update the tracking for stream.
-	if byStreamMode := t.presencesByStream[stream.Mode]; len(byStreamMode) == 1 {
-		// This is the only stream for this stream mode.
-		if byStream := byStreamMode[stream]; len(byStream) == 1 {
-			// This was the only presence in the only stream for this stream mode, discard the whole list.
-			delete(t.presencesByStream, stream.Mode)
-		} else {
-			// There were other presences for the stream, drop just this one.
-			delete(byStream, pc)
-		}
-	} else {
-		// There are other streams for this stream mode.
-		if byStream := byStreamMode[stream]; len(byStream) == 1 {
-			// This was the only presence for the stream, discard the whole list.
-			delete(byStreamMode, stream)
-		} else {
-			// There were other presences for the stream, drop just this one.
-			delete(byStream, pc)
-		}
-	}
+	t.removePresenceFromStreamIndex(pc)
 
 	t.Unlock()
 	if !p.Meta.Hidden {
@@ -444,46 +423,24 @@ func (t *LocalTracker) UntrackMulti(sessionID uuid.UUID, streams []*PresenceStre
 
 		bySession, anyTracked := t.presencesBySession[sessionID]
 		if !anyTracked {
-			// Nothing tracked for the session.
 			t.Unlock()
 			return
 		}
 		p, found := bySession[pc]
 		if !found {
-			// The session had other presences, but not for this stream.
 			continue
 		}
 
 		// Update the tracking for session.
 		if len(bySession) == 1 {
-			// This was the only presence for the session, discard the whole list.
 			delete(t.presencesBySession, sessionID)
 		} else {
-			// There were other presences for the session, drop just this one.
 			delete(bySession, pc)
 		}
 		t.count.Dec()
 
 		// Update the tracking for stream.
-		if byStreamMode := t.presencesByStream[stream.Mode]; len(byStreamMode) == 1 {
-			// This is the only stream for this stream mode.
-			if byStream := byStreamMode[*stream]; len(byStream) == 1 {
-				// This was the only presence in the only stream for this stream mode, discard the whole list.
-				delete(t.presencesByStream, stream.Mode)
-			} else {
-				// There were other presences for the stream, drop just this one.
-				delete(byStream, pc)
-			}
-		} else {
-			// There are other streams for this stream mode.
-			if byStream := byStreamMode[*stream]; len(byStream) == 1 {
-				// This was the only presence for the stream, discard the whole list.
-				delete(byStreamMode, *stream)
-			} else {
-				// There were other presences for the stream, drop just this one.
-				delete(byStream, pc)
-			}
-		}
+		t.removePresenceFromStreamIndex(pc)
 
 		if !p.Meta.Hidden {
 			syncAtomic.StoreUint32(&p.Meta.Reason, uint32(runtime.PresenceReasonLeave))
@@ -502,35 +459,14 @@ func (t *LocalTracker) UntrackAll(sessionID uuid.UUID, reason runtime.PresenceRe
 
 	bySession, anyTracked := t.presencesBySession[sessionID]
 	if !anyTracked {
-		// Nothing tracked for the session.
 		t.Unlock()
 		return
 	}
 
 	leaves := make([]*Presence, 0, len(bySession))
 	for pc, p := range bySession {
-		// Update the tracking for stream.
-		if byStreamMode := t.presencesByStream[pc.Stream.Mode]; len(byStreamMode) == 1 {
-			// This is the only stream for this stream mode.
-			if byStream := byStreamMode[pc.Stream]; len(byStream) == 1 {
-				// This was the only presence in the only stream for this stream mode, discard the whole list.
-				delete(t.presencesByStream, pc.Stream.Mode)
-			} else {
-				// There were other presences for the stream, drop just this one.
-				delete(byStream, pc)
-			}
-		} else {
-			// There are other streams for this stream mode.
-			if byStream := byStreamMode[pc.Stream]; len(byStream) == 1 {
-				// This was the only presence for the stream, discard the whole list.
-				delete(byStreamMode, pc.Stream)
-			} else {
-				// There were other presences for the stream, drop just this one.
-				delete(byStream, pc)
-			}
-		}
+		t.removePresenceFromStreamIndex(pc)
 
-		// Check if there should be an event for this presence.
 		if !p.Meta.Hidden {
 			syncAtomic.StoreUint32(&p.Meta.Reason, uint32(reason))
 			leaves = append(leaves, p)
@@ -538,7 +474,6 @@ func (t *LocalTracker) UntrackAll(sessionID uuid.UUID, reason runtime.PresenceRe
 
 		t.count.Dec()
 	}
-	// Discard the tracking for session.
 	delete(t.presencesBySession, sessionID)
 
 	t.Unlock()
@@ -694,44 +629,22 @@ func (t *LocalTracker) UntrackLocalByModes(sessionID uuid.UUID, modes map[uint8]
 
 	for pc, p := range bySession {
 		if _, found := modes[pc.Stream.Mode]; !found {
-			// Not a stream mode we need to check.
 			continue
 		}
 		if pc.Stream == skipStream {
-			// Skip this stream based on input.
 			continue
 		}
 
 		// Update the tracking for session.
 		if len(bySession) == 1 {
-			// This was the only presence for the session, discard the whole list.
 			delete(t.presencesBySession, sessionID)
 		} else {
-			// There were other presences for the session, drop just this one.
 			delete(bySession, pc)
 		}
 		t.count.Dec()
 
 		// Update the tracking for stream.
-		if byStreamMode := t.presencesByStream[pc.Stream.Mode]; len(byStreamMode) == 1 {
-			// This is the only stream for this stream mode.
-			if byStream := byStreamMode[pc.Stream]; len(byStream) == 1 {
-				// This was the only presence in the only stream for this stream mode, discard the whole list.
-				delete(t.presencesByStream, pc.Stream.Mode)
-			} else {
-				// There were other presences for the stream, drop just this one.
-				delete(byStream, pc)
-			}
-		} else {
-			// There are other streams for this stream mode.
-			if byStream := byStreamMode[pc.Stream]; len(byStream) == 1 {
-				// This was the only presence for the stream, discard the whole list.
-				delete(byStreamMode, pc.Stream)
-			} else {
-				// There were other presences for the stream, drop just this one.
-				delete(byStream, pc)
-			}
-		}
+		t.removePresenceFromStreamIndex(pc)
 
 		if !p.Meta.Hidden {
 			syncAtomic.StoreUint32(&p.Meta.Reason, uint32(runtime.PresenceReasonLeave))
@@ -1028,276 +941,36 @@ func (t *LocalTracker) processEvent(e *PresenceEvent) {
 	}
 
 	// Send joins, together with any leaves for the same stream.
-	for stream, joins := range streamJoins {
-		leaves, ok := streamLeaves[stream]
-		if ok {
-			delete(streamLeaves, stream)
-		}
+	// Collect all streams that have events, then deliver once per stream.
+	allStreams := make(map[PresenceStream]struct{}, len(streamJoins)+len(streamLeaves))
+	for stream := range streamJoins {
+		allStreams[stream] = struct{}{}
+	}
+	for stream := range streamLeaves {
+		allStreams[stream] = struct{}{}
+	}
+
+	for stream := range allStreams {
+		joins := streamJoins[stream]
+		leaves := streamLeaves[stream]
 
 		if stream.Mode == StreamModeStatus {
 			t.statusRegistry.Queue(stream.Subject, joins, leaves)
 			continue
 		}
 
-		// Construct the wire representation of the stream.
-		streamWire := &rtapi.Stream{
-			Mode:  int32(stream.Mode),
-			Label: stream.Label,
-		}
-		if stream.Subject != uuid.Nil {
-			streamWire.Subject = stream.Subject.String()
-		}
-		if stream.Subcontext != uuid.Nil {
-			streamWire.Subcontext = stream.Subcontext.String()
-		}
-
-		// Find the list of event recipients first so we can skip event encoding work if it's not necessary.
+		// Find the list of event recipients first so we can skip envelope construction if it's not necessary.
 		sessionIDs := t.ListLocalSessionIDByStream(stream)
 		if len(sessionIDs) == 0 {
 			continue
 		}
 
-		// Construct the wire representation of the event based on the stream mode.
-		var envelope *rtapi.Envelope
-		switch stream.Mode {
-		case StreamModeChannel:
-			channelID, err := StreamToChannelId(stream)
-			if err != nil {
-				// Should not happen thanks to previous validation, but guard just in case.
-				t.logger.Error("Error converting stream to channel identifier in presence event", zap.Error(err), zap.Any("stream", stream))
-				continue
-			}
-			envelope = &rtapi.Envelope{Message: &rtapi.Envelope_ChannelPresenceEvent{ChannelPresenceEvent: &rtapi.ChannelPresenceEvent{
-				ChannelId: channelID,
-				Joins:     joins,
-				Leaves:    leaves,
-				RoomName:  streamWire.Label,
-			}}}
-		case StreamModeGroup:
-			channelID, err := StreamToChannelId(stream)
-			if err != nil {
-				// Should not happen thanks to previous validation, but guard just in case.
-				t.logger.Error("Error converting stream to channel identifier in presence event", zap.Error(err), zap.Any("stream", stream))
-				continue
-			}
-			envelope = &rtapi.Envelope{Message: &rtapi.Envelope_ChannelPresenceEvent{ChannelPresenceEvent: &rtapi.ChannelPresenceEvent{
-				ChannelId: channelID,
-				Joins:     joins,
-				Leaves:    leaves,
-				GroupId:   streamWire.Subject,
-			}}}
-		case StreamModeDM:
-			channelID, err := StreamToChannelId(stream)
-			if err != nil {
-				// Should not happen thanks to previous validation, but guard just in case.
-				t.logger.Error("Error converting stream to channel identifier in presence event", zap.Error(err), zap.Any("stream", stream))
-				continue
-			}
-			envelope = &rtapi.Envelope{Message: &rtapi.Envelope_ChannelPresenceEvent{ChannelPresenceEvent: &rtapi.ChannelPresenceEvent{
-				ChannelId: channelID,
-				Joins:     joins,
-				Leaves:    leaves,
-				UserIdOne: streamWire.Subject,
-				UserIdTwo: streamWire.Subcontext,
-			}}}
-		case StreamModeMatchRelayed:
-			fallthrough
-		case StreamModeMatchAuthoritative:
-			envelope = &rtapi.Envelope{Message: &rtapi.Envelope_MatchPresenceEvent{MatchPresenceEvent: &rtapi.MatchPresenceEvent{
-				MatchId: fmt.Sprintf("%v.%v", stream.Subject.String(), stream.Label),
-				Joins:   joins,
-				Leaves:  leaves,
-			}}}
-		case StreamModeParty:
-			envelope = &rtapi.Envelope{Message: &rtapi.Envelope_PartyPresenceEvent{PartyPresenceEvent: &rtapi.PartyPresenceEvent{
-				PartyId: fmt.Sprintf("%v.%v", stream.Subject.String(), stream.Label),
-				Joins:   joins,
-				Leaves:  leaves,
-			}}}
-		default:
-			envelope = &rtapi.Envelope{Message: &rtapi.Envelope_StreamPresenceEvent{StreamPresenceEvent: &rtapi.StreamPresenceEvent{
-				Stream: streamWire,
-				Joins:  joins,
-				Leaves: leaves,
-			}}}
-		}
-
-		// Prepare payload variables but do not initialize until we hit a session that needs them to avoid unnecessary work.
-		var payloadProtobuf []byte
-		var payloadJSON []byte
-
-		// Deliver event.
-		for _, sessionID := range sessionIDs {
-			session := t.sessionRegistry.Get(sessionID)
-			if session == nil {
-				t.logger.Debug("Could not deliver presence event, no session", zap.String("sid", sessionID.String()))
-				continue
-			}
-
-			var err error
-			switch session.Format() {
-			case SessionFormatProtobuf:
-				if payloadProtobuf == nil {
-					// Marshal the payload now that we know this format is needed.
-					payloadProtobuf, err = proto.Marshal(envelope)
-					if err != nil {
-						t.logger.Error("Could not marshal presence event", zap.Error(err))
-						return
-					}
-				}
-				err = session.SendBytes(payloadProtobuf, true)
-			case SessionFormatJson:
-				fallthrough
-			default:
-				if payloadJSON == nil {
-					// Marshal the payload now that we know this format is needed.
-					if buf, err := t.protojsonMarshaler.Marshal(envelope); err == nil {
-						payloadJSON = buf
-					} else {
-						t.logger.Error("Could not marshal presence event", zap.Error(err))
-						return
-					}
-				}
-				err = session.SendBytes(payloadJSON, true)
-			}
-			if err != nil {
-				t.logger.Error("Failed to deliver presence event", zap.String("sid", sessionID.String()), zap.Error(err))
-			}
-		}
-	}
-
-	// If there are leaves without corresponding joins.
-	for stream, leaves := range streamLeaves {
-		if stream.Mode == StreamModeStatus {
-			t.statusRegistry.Queue(stream.Subject, nil, leaves)
+		envelope := t.buildPresenceEnvelope(stream, joins, leaves)
+		if envelope == nil {
 			continue
 		}
 
-		// Construct the wire representation of the stream.
-		streamWire := &rtapi.Stream{
-			Mode:  int32(stream.Mode),
-			Label: stream.Label,
-		}
-		if stream.Subject != uuid.Nil {
-			streamWire.Subject = stream.Subject.String()
-		}
-		if stream.Subcontext != uuid.Nil {
-			streamWire.Subcontext = stream.Subcontext.String()
-		}
-
-		// Find the list of event recipients first so we can skip event encoding work if it's not necessary.
-		sessionIDs := t.ListLocalSessionIDByStream(stream)
-		if len(sessionIDs) == 0 {
-			continue
-		}
-
-		// Construct the wire representation of the event based on the stream mode.
-		var envelope *rtapi.Envelope
-		switch stream.Mode {
-		case StreamModeChannel:
-			channelID, err := StreamToChannelId(stream)
-			if err != nil {
-				// Should not happen thanks to previous validation, but guard just in case.
-				t.logger.Error("Error converting stream to channel identifier in presence event", zap.Error(err), zap.Any("stream", stream))
-				continue
-			}
-			envelope = &rtapi.Envelope{Message: &rtapi.Envelope_ChannelPresenceEvent{ChannelPresenceEvent: &rtapi.ChannelPresenceEvent{
-				ChannelId: channelID,
-				// No joins.
-				Leaves:   leaves,
-				RoomName: streamWire.Label,
-			}}}
-		case StreamModeGroup:
-			channelID, err := StreamToChannelId(stream)
-			if err != nil {
-				// Should not happen thanks to previous validation, but guard just in case.
-				t.logger.Error("Error converting stream to channel identifier in presence event", zap.Error(err), zap.Any("stream", stream))
-				continue
-			}
-			envelope = &rtapi.Envelope{Message: &rtapi.Envelope_ChannelPresenceEvent{ChannelPresenceEvent: &rtapi.ChannelPresenceEvent{
-				ChannelId: channelID,
-				// No joins.
-				Leaves:  leaves,
-				GroupId: streamWire.Subject,
-			}}}
-		case StreamModeDM:
-			channelID, err := StreamToChannelId(stream)
-			if err != nil {
-				// Should not happen thanks to previous validation, but guard just in case.
-				t.logger.Error("Error converting stream to channel identifier in presence event", zap.Error(err), zap.Any("stream", stream))
-				continue
-			}
-			envelope = &rtapi.Envelope{Message: &rtapi.Envelope_ChannelPresenceEvent{ChannelPresenceEvent: &rtapi.ChannelPresenceEvent{
-				ChannelId: channelID,
-				// No joins.
-				Leaves:    leaves,
-				UserIdOne: streamWire.Subject,
-				UserIdTwo: streamWire.Subcontext,
-			}}}
-		case StreamModeMatchRelayed:
-			fallthrough
-		case StreamModeMatchAuthoritative:
-			envelope = &rtapi.Envelope{Message: &rtapi.Envelope_MatchPresenceEvent{MatchPresenceEvent: &rtapi.MatchPresenceEvent{
-				MatchId: fmt.Sprintf("%v.%v", stream.Subject.String(), stream.Label),
-				// No joins.
-				Leaves: leaves,
-			}}}
-		case StreamModeParty:
-			envelope = &rtapi.Envelope{Message: &rtapi.Envelope_PartyPresenceEvent{PartyPresenceEvent: &rtapi.PartyPresenceEvent{
-				PartyId: fmt.Sprintf("%v.%v", stream.Subject.String(), stream.Label),
-				// No joins.
-				Leaves: leaves,
-			}}}
-		default:
-			envelope = &rtapi.Envelope{Message: &rtapi.Envelope_StreamPresenceEvent{StreamPresenceEvent: &rtapi.StreamPresenceEvent{
-				Stream: streamWire,
-				// No joins.
-				Leaves: leaves,
-			}}}
-		}
-
-		// Prepare payload variables but do not initialize until we hit a session that needs them to avoid unnecessary work.
-		var payloadProtobuf []byte
-		var payloadJSON []byte
-
-		// Deliver event.
-		for _, sessionID := range sessionIDs {
-			session := t.sessionRegistry.Get(sessionID)
-			if session == nil {
-				t.logger.Debug("Could not deliver presence event, no session", zap.String("sid", sessionID.String()))
-				continue
-			}
-
-			var err error
-			switch session.Format() {
-			case SessionFormatProtobuf:
-				if payloadProtobuf == nil {
-					// Marshal the payload now that we know this format is needed.
-					payloadProtobuf, err = proto.Marshal(envelope)
-					if err != nil {
-						t.logger.Error("Could not marshal presence event", zap.Error(err))
-						return
-					}
-				}
-				err = session.SendBytes(payloadProtobuf, true)
-			case SessionFormatJson:
-				fallthrough
-			default:
-				if payloadJSON == nil {
-					// Marshal the payload now that we know this format is needed.
-					if buf, err := t.protojsonMarshaler.Marshal(envelope); err == nil {
-						payloadJSON = buf
-					} else {
-						t.logger.Error("Could not marshal presence event", zap.Error(err))
-						return
-					}
-				}
-				err = session.SendBytes(payloadJSON, true)
-			}
-			if err != nil {
-				t.logger.Error("Failed to deliver presence event", zap.String("sid", sessionID.String()), zap.Error(err))
-			}
-		}
+		deliverEnvelopeToSessions(t.logger, t.sessionRegistry, t.protojsonMarshaler, envelope, sessionIDs)
 	}
 }
 
@@ -1316,4 +989,98 @@ func (t *LocalTracker) getSession(id uuid.UUID) Session {
 	}
 
 	return session
+}
+
+// removePresenceFromStreamIndex removes a single presence from the stream index.
+// Must be called while holding the tracker write lock.
+func (t *LocalTracker) removePresenceFromStreamIndex(pc presenceCompact) {
+	byStreamMode := t.presencesByStream[pc.Stream.Mode]
+	if len(byStreamMode) == 1 {
+		if byStream := byStreamMode[pc.Stream]; len(byStream) == 1 {
+			delete(t.presencesByStream, pc.Stream.Mode)
+		} else {
+			delete(byStream, pc)
+		}
+	} else {
+		if byStream := byStreamMode[pc.Stream]; len(byStream) == 1 {
+			delete(byStreamMode, pc.Stream)
+		} else {
+			delete(byStream, pc)
+		}
+	}
+}
+
+// buildPresenceEnvelope constructs the wire envelope for a presence event on a
+// non-status stream. Returns nil if the stream cannot be converted (e.g. bad channel id).
+func (t *LocalTracker) buildPresenceEnvelope(stream PresenceStream, joins, leaves []*rtapi.UserPresence) *rtapi.Envelope {
+	streamWire := &rtapi.Stream{
+		Mode:  int32(stream.Mode),
+		Label: stream.Label,
+	}
+	if stream.Subject != uuid.Nil {
+		streamWire.Subject = stream.Subject.String()
+	}
+	if stream.Subcontext != uuid.Nil {
+		streamWire.Subcontext = stream.Subcontext.String()
+	}
+
+	switch stream.Mode {
+	case StreamModeChannel:
+		channelID, err := StreamToChannelId(stream)
+		if err != nil {
+			t.logger.Error("Error converting stream to channel identifier in presence event", zap.Error(err), zap.Any("stream", stream))
+			return nil
+		}
+		return &rtapi.Envelope{Message: &rtapi.Envelope_ChannelPresenceEvent{ChannelPresenceEvent: &rtapi.ChannelPresenceEvent{
+			ChannelId: channelID,
+			Joins:     joins,
+			Leaves:    leaves,
+			RoomName:  streamWire.Label,
+		}}}
+	case StreamModeGroup:
+		channelID, err := StreamToChannelId(stream)
+		if err != nil {
+			t.logger.Error("Error converting stream to channel identifier in presence event", zap.Error(err), zap.Any("stream", stream))
+			return nil
+		}
+		return &rtapi.Envelope{Message: &rtapi.Envelope_ChannelPresenceEvent{ChannelPresenceEvent: &rtapi.ChannelPresenceEvent{
+			ChannelId: channelID,
+			Joins:     joins,
+			Leaves:    leaves,
+			GroupId:   streamWire.Subject,
+		}}}
+	case StreamModeDM:
+		channelID, err := StreamToChannelId(stream)
+		if err != nil {
+			t.logger.Error("Error converting stream to channel identifier in presence event", zap.Error(err), zap.Any("stream", stream))
+			return nil
+		}
+		return &rtapi.Envelope{Message: &rtapi.Envelope_ChannelPresenceEvent{ChannelPresenceEvent: &rtapi.ChannelPresenceEvent{
+			ChannelId: channelID,
+			Joins:     joins,
+			Leaves:    leaves,
+			UserIdOne: streamWire.Subject,
+			UserIdTwo: streamWire.Subcontext,
+		}}}
+	case StreamModeMatchRelayed:
+		fallthrough
+	case StreamModeMatchAuthoritative:
+		return &rtapi.Envelope{Message: &rtapi.Envelope_MatchPresenceEvent{MatchPresenceEvent: &rtapi.MatchPresenceEvent{
+			MatchId: fmt.Sprintf("%v.%v", stream.Subject.String(), stream.Label),
+			Joins:   joins,
+			Leaves:  leaves,
+		}}}
+	case StreamModeParty:
+		return &rtapi.Envelope{Message: &rtapi.Envelope_PartyPresenceEvent{PartyPresenceEvent: &rtapi.PartyPresenceEvent{
+			PartyId: fmt.Sprintf("%v.%v", stream.Subject.String(), stream.Label),
+			Joins:   joins,
+			Leaves:  leaves,
+		}}}
+	default:
+		return &rtapi.Envelope{Message: &rtapi.Envelope_StreamPresenceEvent{StreamPresenceEvent: &rtapi.StreamPresenceEvent{
+			Stream: streamWire,
+			Joins:  joins,
+			Leaves: leaves,
+		}}}
+	}
 }
