@@ -14,7 +14,7 @@ func TestServer_ListFriendsOfFriends(t *testing.T) {
 	db := NewDB(t)
 
 	sessionRegistry := NewLocalSessionRegistry(metrics)
-	statusRegistry := NewLocalStatusRegistry(logger, cfg, sessionRegistry, protojsonMarshaler)
+	statusRegistry := NewLocalStatusRegistry(logger, sessionRegistry, protojsonMarshaler, NewOnlineCache())
 
 	// user
 	uid := uuid.Must(uuid.NewV4())

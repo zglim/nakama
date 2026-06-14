@@ -27,7 +27,6 @@ import (
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -168,6 +167,25 @@ type Tracker interface {
 	ListPresenceIDByStream(stream PresenceStream) []*PresenceID
 	// Fast lookup of presences for a set of user IDs + stream mode.
 	ListPresenceIDByStreams(fill map[PresenceStream][]*PresenceID)
+
+	// RegisterPresenceEventListener adds a listener that will be called when
+	// status stream presence events are processed. This decouples the tracker
+	// from specific consumers (like the StatusRegistry) by using a generic
+	// listener pattern.
+	RegisterPresenceEventListener(listener PresenceEventListener)
+}
+
+// PresenceEventListener receives callbacks when the tracker processes status
+// stream presence events. This interface decouples the tracker from specific
+// consumers, allowing multiple components to react to presence changes without
+// the tracker needing to know about them directly.
+//
+// The primary implementation is the StatusRegistry, which uses these events to
+// maintain the online cache and deliver status updates to followers.
+type PresenceEventListener interface {
+	// OnPresenceEvent is called when status stream presences change.
+	// joins and/or leaves will be non-empty (at least one is guaranteed).
+	OnPresenceEvent(userID uuid.UUID, joins, leaves []*rtapi.UserPresence)
 }
 
 type presenceCompact struct {
@@ -178,32 +196,32 @@ type presenceCompact struct {
 
 type LocalTracker struct {
 	sync.RWMutex
-	logger             *zap.Logger
-	matchJoinListener  func(id uuid.UUID, joins []*MatchPresence)
-	matchLeaveListener func(id uuid.UUID, leaves []*MatchPresence)
-	partyJoinListener  func(id uuid.UUID, joins []*Presence)
-	partyLeaveListener func(id uuid.UUID, leaves []*Presence)
-	sessionRegistry    SessionRegistry
-	statusRegistry     StatusRegistry
-	metrics            Metrics
-	protojsonMarshaler *protojson.MarshalOptions
-	name               string
-	eventsCh           chan *PresenceEvent
-	presencesByStream  map[uint8]map[PresenceStream]map[presenceCompact]*Presence
-	presencesBySession map[uuid.UUID]map[presenceCompact]*Presence
-	count              *atomic.Int64
+	logger                    *zap.Logger
+	matchJoinListener         func(id uuid.UUID, joins []*MatchPresence)
+	matchLeaveListener        func(id uuid.UUID, leaves []*MatchPresence)
+	partyJoinListener         func(id uuid.UUID, joins []*Presence)
+	partyLeaveListener        func(id uuid.UUID, leaves []*Presence)
+	sessionRegistry           SessionRegistry
+	metrics                   Metrics
+	protojsonMarshaler        *protojson.MarshalOptions
+	name                      string
+	eventsCh                  chan *PresenceEvent
+	presencesByStream         map[uint8]map[PresenceStream]map[presenceCompact]*Presence
+	presencesBySession        map[uuid.UUID]map[presenceCompact]*Presence
+	count                     *atomic.Int64
+	presenceEventListeners    []PresenceEventListener
+	presenceEventListenersMu  sync.RWMutex
 
 	ctx         context.Context
 	ctxCancelFn context.CancelFunc
 }
 
-func StartLocalTracker(logger *zap.Logger, config Config, sessionRegistry SessionRegistry, statusRegistry StatusRegistry, metrics Metrics, protojsonMarshaler *protojson.MarshalOptions) Tracker {
+func StartLocalTracker(logger *zap.Logger, config Config, sessionRegistry SessionRegistry, metrics Metrics, protojsonMarshaler *protojson.MarshalOptions) Tracker {
 	ctx, ctxCancelFn := context.WithCancel(context.Background())
 
 	t := &LocalTracker{
 		logger:             logger,
 		sessionRegistry:    sessionRegistry,
-		statusRegistry:     statusRegistry,
 		metrics:            metrics,
 		protojsonMarshaler: protojsonMarshaler,
 		name:               config.GetName(),
@@ -253,6 +271,24 @@ func (t *LocalTracker) SetPartyLeaveListener(f func(id uuid.UUID, leaves []*Pres
 func (t *LocalTracker) Stop() {
 	// No need to explicitly clean up the events channel, just let the application exit.
 	t.ctxCancelFn()
+}
+
+// RegisterPresenceEventListener adds a listener that will be called when
+// status stream presence events are processed by the tracker.
+func (t *LocalTracker) RegisterPresenceEventListener(listener PresenceEventListener) {
+	t.presenceEventListenersMu.Lock()
+	defer t.presenceEventListenersMu.Unlock()
+	t.presenceEventListeners = append(t.presenceEventListeners, listener)
+}
+
+// notifyPresenceListeners dispatches a status stream presence event to all
+// registered listeners. Called from processEvent for status stream events.
+func (t *LocalTracker) notifyPresenceListeners(userID uuid.UUID, joins, leaves []*rtapi.UserPresence) {
+	t.presenceEventListenersMu.RLock()
+	defer t.presenceEventListenersMu.RUnlock()
+	for _, listener := range t.presenceEventListeners {
+		listener.OnPresenceEvent(userID, joins, leaves)
+	}
 }
 
 func (t *LocalTracker) Track(ctx context.Context, sessionID uuid.UUID, stream PresenceStream, userID uuid.UUID, meta PresenceMeta) (bool, bool) {
@@ -1035,7 +1071,7 @@ func (t *LocalTracker) processEvent(e *PresenceEvent) {
 		}
 
 		if stream.Mode == StreamModeStatus {
-			t.statusRegistry.Queue(stream.Subject, joins, leaves)
+			t.notifyPresenceListeners(stream.Subject, joins, leaves)
 			continue
 		}
 
@@ -1122,54 +1158,14 @@ func (t *LocalTracker) processEvent(e *PresenceEvent) {
 			}}}
 		}
 
-		// Prepare payload variables but do not initialize until we hit a session that needs them to avoid unnecessary work.
-		var payloadProtobuf []byte
-		var payloadJSON []byte
-
-		// Deliver event.
-		for _, sessionID := range sessionIDs {
-			session := t.sessionRegistry.Get(sessionID)
-			if session == nil {
-				t.logger.Debug("Could not deliver presence event, no session", zap.String("sid", sessionID.String()))
-				continue
-			}
-
-			var err error
-			switch session.Format() {
-			case SessionFormatProtobuf:
-				if payloadProtobuf == nil {
-					// Marshal the payload now that we know this format is needed.
-					payloadProtobuf, err = proto.Marshal(envelope)
-					if err != nil {
-						t.logger.Error("Could not marshal presence event", zap.Error(err))
-						return
-					}
-				}
-				err = session.SendBytes(payloadProtobuf, true)
-			case SessionFormatJson:
-				fallthrough
-			default:
-				if payloadJSON == nil {
-					// Marshal the payload now that we know this format is needed.
-					if buf, err := t.protojsonMarshaler.Marshal(envelope); err == nil {
-						payloadJSON = buf
-					} else {
-						t.logger.Error("Could not marshal presence event", zap.Error(err))
-						return
-					}
-				}
-				err = session.SendBytes(payloadJSON, true)
-			}
-			if err != nil {
-				t.logger.Error("Failed to deliver presence event", zap.String("sid", sessionID.String()), zap.Error(err))
-			}
-		}
+		// Deliver event to all sessions subscribed to this stream.
+		broadcastToSessions(t.logger, t.sessionRegistry, sessionIDs, envelope, t.protojsonMarshaler)
 	}
 
 	// If there are leaves without corresponding joins.
 	for stream, leaves := range streamLeaves {
 		if stream.Mode == StreamModeStatus {
-			t.statusRegistry.Queue(stream.Subject, nil, leaves)
+			t.notifyPresenceListeners(stream.Subject, nil, leaves)
 			continue
 		}
 
@@ -1256,48 +1252,8 @@ func (t *LocalTracker) processEvent(e *PresenceEvent) {
 			}}}
 		}
 
-		// Prepare payload variables but do not initialize until we hit a session that needs them to avoid unnecessary work.
-		var payloadProtobuf []byte
-		var payloadJSON []byte
-
-		// Deliver event.
-		for _, sessionID := range sessionIDs {
-			session := t.sessionRegistry.Get(sessionID)
-			if session == nil {
-				t.logger.Debug("Could not deliver presence event, no session", zap.String("sid", sessionID.String()))
-				continue
-			}
-
-			var err error
-			switch session.Format() {
-			case SessionFormatProtobuf:
-				if payloadProtobuf == nil {
-					// Marshal the payload now that we know this format is needed.
-					payloadProtobuf, err = proto.Marshal(envelope)
-					if err != nil {
-						t.logger.Error("Could not marshal presence event", zap.Error(err))
-						return
-					}
-				}
-				err = session.SendBytes(payloadProtobuf, true)
-			case SessionFormatJson:
-				fallthrough
-			default:
-				if payloadJSON == nil {
-					// Marshal the payload now that we know this format is needed.
-					if buf, err := t.protojsonMarshaler.Marshal(envelope); err == nil {
-						payloadJSON = buf
-					} else {
-						t.logger.Error("Could not marshal presence event", zap.Error(err))
-						return
-					}
-				}
-				err = session.SendBytes(payloadJSON, true)
-			}
-			if err != nil {
-				t.logger.Error("Failed to deliver presence event", zap.String("sid", sessionID.String()), zap.Error(err))
-			}
-		}
+		// Deliver event to all sessions subscribed to this stream.
+		broadcastToSessions(t.logger, t.sessionRegistry, sessionIDs, envelope, t.protojsonMarshaler)
 	}
 }
 

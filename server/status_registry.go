@@ -15,7 +15,6 @@
 package server
 
 import (
-	"context"
 	"sync"
 
 	"github.com/gofrs/uuid/v5"
@@ -23,17 +22,26 @@ import (
 	"github.com/heroiclabs/nakama-common/rtapi"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/proto"
 )
-
-type statusEvent struct {
-	userID uuid.UUID
-	joins  []*rtapi.UserPresence
-	leaves []*rtapi.UserPresence
-}
 
 var _ StatusRegistry = (*LocalStatusRegistry)(nil)
 
+// StatusRegistry manages follow relationships between sessions and users for
+// the purpose of delivering status presence events.
+//
+// When a session follows a user, it will receive status presence events
+// (joins/leaves/updates) for that user. The registry also delegates online
+// state queries to the shared OnlineCache.
+//
+// The StatusRegistry implements PresenceEventListener and is registered with
+// the Tracker. When the tracker processes status stream events, it calls
+// OnPresenceEvent which updates the online cache and notifies followers.
+//
+// Flow:
+//   Tracker processes status event
+//     -> calls StatusRegistry.OnPresenceEvent(joins, leaves)
+//       -> OnlineCache.Apply(userID, joins, leaves)
+//       -> delivers StatusPresenceEvent to all follower sessions
 type StatusRegistry interface {
 	Stop()
 	Follow(sessionID uuid.UUID, userIDs map[uuid.UUID]struct{})
@@ -44,149 +52,49 @@ type StatusRegistry interface {
 	FillOnlineAccounts(accounts []*api.Account)
 	FillOnlineFriends(friends []*api.Friend)
 	FillOnlineGroupUsers(groupUsers []*api.GroupUserList_GroupUser)
-	Queue(userID uuid.UUID, joins, leaves []*rtapi.UserPresence)
+	// OnPresenceEvent is called by the tracker when status stream presences change.
+	// It updates the online cache and delivers events to followers.
+	OnPresenceEvent(userID uuid.UUID, joins, leaves []*rtapi.UserPresence)
 }
 
+// LocalStatusRegistry is the in-process implementation of StatusRegistry.
 type LocalStatusRegistry struct {
 	sync.RWMutex
 	logger             *zap.Logger
 	sessionRegistry    SessionRegistry
 	protojsonMarshaler *protojson.MarshalOptions
+	onlineCache        *OnlineCache
 
-	ctx         context.Context
-	ctxCancelFn context.CancelFunc
-
-	eventsCh  chan *statusEvent
+	// bySession maps session ID -> set of user IDs that session follows.
 	bySession map[uuid.UUID]map[uuid.UUID]struct{}
-	byUser    map[uuid.UUID]map[uuid.UUID]struct{}
-
-	onlineMutex *sync.RWMutex
-	onlineCache map[uuid.UUID]map[string]struct{}
+	// byUser maps user ID -> set of session IDs that follow them.
+	byUser map[uuid.UUID]map[uuid.UUID]struct{}
 }
 
-func NewLocalStatusRegistry(logger *zap.Logger, config Config, sessionRegistry SessionRegistry, protojsonMarshaler *protojson.MarshalOptions) StatusRegistry {
-	ctx, ctxCancelFn := context.WithCancel(context.Background())
-
-	s := &LocalStatusRegistry{
+// NewLocalStatusRegistry creates a new local status registry.
+// The onlineCache is shared with other components that need to query online state.
+func NewLocalStatusRegistry(logger *zap.Logger, sessionRegistry SessionRegistry, protojsonMarshaler *protojson.MarshalOptions, onlineCache *OnlineCache) StatusRegistry {
+	return &LocalStatusRegistry{
 		logger:             logger,
 		sessionRegistry:    sessionRegistry,
 		protojsonMarshaler: protojsonMarshaler,
-
-		ctx:         ctx,
-		ctxCancelFn: ctxCancelFn,
-
-		eventsCh:  make(chan *statusEvent, config.GetTracker().EventQueueSize),
-		bySession: make(map[uuid.UUID]map[uuid.UUID]struct{}), // Session ID to user IDs they follow.
-		byUser:    make(map[uuid.UUID]map[uuid.UUID]struct{}), // User ID to session IDs that follow them.
-
-		onlineMutex: &sync.RWMutex{},
-		onlineCache: make(map[uuid.UUID]map[string]struct{}), // User ID to their own session IDs they have a status on.
+		onlineCache:        onlineCache,
+		bySession:          make(map[uuid.UUID]map[uuid.UUID]struct{}),
+		byUser:             make(map[uuid.UUID]map[uuid.UUID]struct{}),
 	}
-
-	go func() {
-		for {
-			select {
-			case <-s.ctx.Done():
-				return
-			case e := <-s.eventsCh:
-				// Track overall user online status.
-				s.onlineMutex.Lock()
-				existing, found := s.onlineCache[e.userID]
-				for _, leave := range e.leaves {
-					if !found {
-						continue
-					}
-					delete(existing, leave.SessionId)
-				}
-				for _, join := range e.joins {
-					if !found {
-						existing = make(map[string]struct{}, 1)
-						s.onlineCache[e.userID] = existing
-						found = true
-					}
-					existing[join.SessionId] = struct{}{}
-				}
-				if found && len(existing) == 0 {
-					delete(s.onlineCache, e.userID)
-				}
-				s.onlineMutex.Unlock()
-
-				// Process status update if the user has any followers.
-				s.RLock()
-				ids, hasFollowers := s.byUser[e.userID]
-				if !hasFollowers {
-					s.RUnlock()
-					continue
-				}
-				sessionIDs := make([]uuid.UUID, 0, len(ids))
-				for id := range ids {
-					sessionIDs = append(sessionIDs, id)
-				}
-				s.RUnlock()
-
-				// Prepare payload variables but do not initialize until we hit a session that needs them to avoid unnecessary work.
-				var payloadProtobuf []byte
-				var payloadJSON []byte
-				envelope := &rtapi.Envelope{Message: &rtapi.Envelope_StatusPresenceEvent{StatusPresenceEvent: &rtapi.StatusPresenceEvent{
-					Joins:  e.joins,
-					Leaves: e.leaves,
-				}}}
-
-				// Deliver event.
-				for _, sessionID := range sessionIDs {
-					session := s.sessionRegistry.Get(sessionID)
-					if session == nil {
-						s.logger.Debug("Could not deliver status event, no session", zap.String("sid", sessionID.String()))
-						continue
-					}
-
-					var err error
-					switch session.Format() {
-					case SessionFormatProtobuf:
-						if payloadProtobuf == nil {
-							// Marshal the payload now that we know this format is needed.
-							payloadProtobuf, err = proto.Marshal(envelope)
-							if err != nil {
-								s.logger.Error("Could not marshal status event", zap.Error(err))
-								return
-							}
-						}
-						err = session.SendBytes(payloadProtobuf, true)
-					case SessionFormatJson:
-						fallthrough
-					default:
-						if payloadJSON == nil {
-							// Marshal the payload now that we know this format is needed.
-							if buf, err := s.protojsonMarshaler.Marshal(envelope); err == nil {
-								payloadJSON = buf
-							} else {
-								s.logger.Error("Could not marshal status event", zap.Error(err))
-								return
-							}
-						}
-						err = session.SendBytes(payloadJSON, true)
-					}
-					if err != nil {
-						s.logger.Error("Failed to deliver status event", zap.String("sid", sessionID.String()), zap.Error(err))
-					}
-				}
-			}
-		}
-	}()
-
-	return s
 }
 
-func (s *LocalStatusRegistry) Stop() {
-	s.ctxCancelFn()
-}
+// Stop is a no-op for the local status registry since it no longer runs a goroutine.
+func (s *LocalStatusRegistry) Stop() {}
 
+// Follow registers a session to receive status events for the given user IDs.
 func (s *LocalStatusRegistry) Follow(sessionID uuid.UUID, userIDs map[uuid.UUID]struct{}) {
 	if len(userIDs) == 0 {
 		return
 	}
 
 	s.Lock()
+	defer s.Unlock()
 
 	sessionFollows, ok := s.bySession[sessionID]
 	if !ok {
@@ -210,55 +118,48 @@ func (s *LocalStatusRegistry) Follow(sessionID uuid.UUID, userIDs map[uuid.UUID]
 		}
 		userFollowers[sessionID] = struct{}{}
 	}
-
-	s.Unlock()
 }
 
+// Unfollow removes follow relationships for the given session and user IDs.
 func (s *LocalStatusRegistry) Unfollow(sessionID uuid.UUID, userIDs []uuid.UUID) {
 	if len(userIDs) == 0 {
 		return
 	}
 
 	s.Lock()
+	defer s.Unlock()
 
 	sessionFollows, ok := s.bySession[sessionID]
 	if !ok {
-		s.Unlock()
 		return
 	}
 	for _, userID := range userIDs {
 		if _, wasFollowed := sessionFollows[userID]; !wasFollowed {
-			// Unfollowing a user that was not followed is a no-op.
 			continue
 		}
 
 		if userFollowers := s.byUser[userID]; len(userFollowers) == 1 {
-			// This was the only follower for that user.
 			delete(s.byUser, userID)
 		} else {
-			// That user had other followers, just drop this one.
 			delete(userFollowers, sessionID)
 		}
 
 		if len(sessionFollows) == 1 {
-			// The session only had this user ID followed.
 			delete(s.bySession, sessionID)
 			break
 		} else {
-			// The session is still following other user IDs, just drop this one.
 			delete(sessionFollows, userID)
 		}
 	}
-
-	s.Unlock()
 }
 
+// UnfollowAll removes all follow relationships for the given session.
 func (s *LocalStatusRegistry) UnfollowAll(sessionID uuid.UUID) {
 	s.Lock()
+	defer s.Unlock()
 
 	sessionFollows, ok := s.bySession[sessionID]
 	if !ok {
-		s.Unlock()
 		return
 	}
 	for userID := range sessionFollows {
@@ -269,73 +170,61 @@ func (s *LocalStatusRegistry) UnfollowAll(sessionID uuid.UUID) {
 		}
 	}
 	delete(s.bySession, sessionID)
-
-	s.Unlock()
 }
 
+// IsOnline returns true if the user has at least one active status session.
 func (s *LocalStatusRegistry) IsOnline(userID uuid.UUID) bool {
-	s.onlineMutex.RLock()
-	_, found := s.onlineCache[userID]
-	s.onlineMutex.RUnlock()
-	return found
+	return s.onlineCache.IsOnline(userID)
 }
 
+// FillOnlineUsers sets the Online field on each user based on the online cache.
 func (s *LocalStatusRegistry) FillOnlineUsers(users []*api.User) {
-	if len(users) == 0 {
-		return
-	}
-
-	s.onlineMutex.RLock()
-	for _, user := range users {
-		_, found := s.onlineCache[uuid.FromStringOrNil(user.Id)]
-		user.Online = found
-	}
-	s.onlineMutex.RUnlock()
+	s.onlineCache.FillOnlineUsers(users)
 }
 
+// FillOnlineAccounts sets the Online field on each account based on the online cache.
 func (s *LocalStatusRegistry) FillOnlineAccounts(accounts []*api.Account) {
-	if len(accounts) == 0 {
-		return
-	}
-
-	s.onlineMutex.RLock()
-	for _, account := range accounts {
-		_, found := s.onlineCache[uuid.FromStringOrNil(account.User.Id)]
-		account.User.Online = found
-	}
-	s.onlineMutex.RUnlock()
+	s.onlineCache.FillOnlineAccounts(accounts)
 }
 
+// FillOnlineFriends sets the Online field on each friend based on the online cache.
 func (s *LocalStatusRegistry) FillOnlineFriends(friends []*api.Friend) {
-	if len(friends) == 0 {
-		return
-	}
-
-	s.onlineMutex.RLock()
-	for _, friend := range friends {
-		_, found := s.onlineCache[uuid.FromStringOrNil(friend.User.Id)]
-		friend.User.Online = found
-	}
-	s.onlineMutex.RUnlock()
+	s.onlineCache.FillOnlineFriends(friends)
 }
 
+// FillOnlineGroupUsers sets the Online field on each group user based on the online cache.
 func (s *LocalStatusRegistry) FillOnlineGroupUsers(groupUsers []*api.GroupUserList_GroupUser) {
-	if len(groupUsers) == 0 {
-		return
-	}
-
-	s.onlineMutex.RLock()
-	for _, groupUser := range groupUsers {
-		_, found := s.onlineCache[uuid.FromStringOrNil(groupUser.User.Id)]
-		groupUser.User.Online = found
-	}
-	s.onlineMutex.RUnlock()
+	s.onlineCache.FillOnlineGroupUsers(groupUsers)
 }
 
-func (s *LocalStatusRegistry) Queue(userID uuid.UUID, joins, leaves []*rtapi.UserPresence) {
-	s.eventsCh <- &statusEvent{
-		userID: userID,
-		joins:  joins,
-		leaves: leaves,
+// OnPresenceEvent is called by the tracker when status stream presences change.
+// It updates the online cache and delivers StatusPresenceEvent envelopes to all
+// sessions that follow the affected user.
+//
+// This method is called synchronously from the tracker's event processing goroutine,
+// so it must not block for extended periods.
+func (s *LocalStatusRegistry) OnPresenceEvent(userID uuid.UUID, joins, leaves []*rtapi.UserPresence) {
+	// Update the online cache first.
+	s.onlineCache.Apply(userID, joins, leaves)
+
+	// Check if any sessions follow this user.
+	s.RLock()
+	followerIDs, hasFollowers := s.byUser[userID]
+	if !hasFollowers {
+		s.RUnlock()
+		return
 	}
+	sessionIDs := make([]uuid.UUID, 0, len(followerIDs))
+	for id := range followerIDs {
+		sessionIDs = append(sessionIDs, id)
+	}
+	s.RUnlock()
+
+	// Build the envelope and deliver to followers.
+	envelope := &rtapi.Envelope{Message: &rtapi.Envelope_StatusPresenceEvent{StatusPresenceEvent: &rtapi.StatusPresenceEvent{
+		Joins:  joins,
+		Leaves: leaves,
+	}}}
+
+	broadcastToSessions(s.logger, s.sessionRegistry, sessionIDs, envelope, s.protojsonMarshaler)
 }

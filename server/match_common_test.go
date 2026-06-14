@@ -255,6 +255,8 @@ func (s *testTracker) ListPresenceIDByStream(stream PresenceStream) []*PresenceI
 
 func (s *testTracker) ListPresenceIDByStreams(fill map[PresenceStream][]*PresenceID) {}
 
+func (s *testTracker) RegisterPresenceEventListener(listener PresenceEventListener) {}
+
 // testSessionRegistry implements SessionRegistry interface and does nothing
 type testSessionRegistry struct{}
 

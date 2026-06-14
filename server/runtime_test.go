@@ -102,7 +102,7 @@ func runtimeWithModulesWithData(t *testing.T, modules map[string]string) (*Runti
 
 	sessionRegistry := NewLocalSessionRegistry(metrics)
 	tracker := &LocalTracker{sessionRegistry: sessionRegistry}
-	statusRegistry := NewLocalStatusRegistry(logger, cfg, sessionRegistry, protojsonMarshaler)
+	statusRegistry := NewLocalStatusRegistry(logger, sessionRegistry, protojsonMarshaler, NewOnlineCache())
 
 	rt, rtInfo, err := NewRuntime(ctx, logger, logger, db, protojsonMarshaler, protojsonUnmarshaler, cfg, "", nil, lbCache, lbRankCache, lbSched, sessionRegistry, nil, statusRegistry, nil, nil, tracker, metrics, nil, &DummyMessageRouter{}, storageIdx, nil)
 
