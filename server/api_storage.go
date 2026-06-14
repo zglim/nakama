@@ -14,10 +14,24 @@
 
 package server
 
+// ---------------------------------------------------------------------------
+// Storage API handlers.
+//
+// Each handler follows the same structure:
+//   1. Extract caller identity from context.
+//   2. Execute optional before-hook (may mutate the request).
+//   3. Validate request parameters (delegated to storage_validate.go).
+//   4. Build core-layer operations and invoke storage engine.
+//   5. Execute optional after-hook.
+//   6. Return response.
+//
+// Parameter validation is intentionally kept in storage_validate.go so that
+// the same rules can be reused by console, runtime and import paths without
+// duplicating logic or importing gRPC status codes.
+// ---------------------------------------------------------------------------
+
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 
 	"github.com/gofrs/uuid/v5"
 	"github.com/heroiclabs/nakama-common/api"
@@ -26,6 +40,11 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
+
+// ---------------------------------------------------------------------------
+// ListStorageObjects — paginated listing of storage objects by collection,
+// optionally filtered by user ID. Supports cursor-based pagination.
+// ---------------------------------------------------------------------------
 
 func (s *ApiServer) ListStorageObjects(ctx context.Context, in *api.ListStorageObjectsRequest) (*api.StorageObjectList, error) {
 	caller := ctx.Value(ctxUserIDKey{}).(uuid.UUID)
@@ -54,23 +73,22 @@ func (s *ApiServer) ListStorageObjects(ctx context.Context, in *api.ListStorageO
 		}
 	}
 
-	limit := 1
-	if in.GetLimit() != nil {
-		if in.GetLimit().Value < 1 || in.GetLimit().Value > 100 {
-			return nil, status.Error(codes.InvalidArgument, "Invalid limit - limit must be between 1 and 100.")
-		}
-		limit = int(in.GetLimit().Value)
+	// Validate parameters.
+	limit, err := validateListStorageLimit(in.GetLimit(), 1)
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
+	uid, hasUserID, err := validateOptionalUserID(in.GetUserId())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	var userID *uuid.UUID
-	if in.GetUserId() != "" {
-		uid, err := uuid.FromString(in.GetUserId())
-		if err != nil {
-			return nil, status.Error(codes.InvalidArgument, "Invalid user ID - make sure user ID is a valid UUID.")
-		}
+	if hasUserID {
 		userID = &uid
 	}
 
+	// Execute query.
 	storageObjectList, code, listingError := StorageListObjects(ctx, logger, s.db, caller, userID, in.GetCollection(), limit, in.GetCursor())
 
 	if listingError != nil {
@@ -92,6 +110,11 @@ func (s *ApiServer) ListStorageObjects(ctx context.Context, in *api.ListStorageO
 
 	return storageObjectList, nil
 }
+
+// ---------------------------------------------------------------------------
+// ReadStorageObjects — batch read of specific storage objects by
+// collection + key + user ID triples.
+// ---------------------------------------------------------------------------
 
 func (s *ApiServer) ReadStorageObjects(ctx context.Context, in *api.ReadStorageObjectsRequest) (*api.StorageObjects, error) {
 	userID := ctx.Value(ctxUserIDKey{}).(uuid.UUID)
@@ -120,22 +143,17 @@ func (s *ApiServer) ReadStorageObjects(ctx context.Context, in *api.ReadStorageO
 		}
 	}
 
-	if in.GetObjectIds() == nil || len(in.GetObjectIds()) == 0 {
+	// Empty input → empty output (short-circuit).
+	if len(in.GetObjectIds()) == 0 {
 		return &api.StorageObjects{}, nil
 	}
 
-	for _, object := range in.GetObjectIds() {
-		if object.GetCollection() == "" || object.GetKey() == "" {
-			return nil, status.Error(codes.InvalidArgument, "Invalid collection or key value supplied. They must be set.")
-		}
-
-		if object.GetUserId() != "" {
-			if uid, err := uuid.FromString(object.GetUserId()); err != nil || uid == uuid.Nil {
-				return nil, status.Error(codes.InvalidArgument, "Invalid user ID - make sure user ID is a valid UUID.")
-			}
-		}
+	// Validate parameters.
+	if err := validateReadStorageObjectIDs(in.GetObjectIds()); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
+	// Execute query.
 	objects, err := StorageReadObjects(ctx, logger, s.db, userID, in.GetObjectIds())
 	if err != nil {
 		return nil, status.Error(codes.Internal, "Error reading storage objects.")
@@ -153,6 +171,11 @@ func (s *ApiServer) ReadStorageObjects(ctx context.Context, in *api.ReadStorageO
 
 	return objects, nil
 }
+
+// ---------------------------------------------------------------------------
+// WriteStorageObjects — batch write (insert or update) of storage objects.
+// Each object must have a valid JSON value and optional permission overrides.
+// ---------------------------------------------------------------------------
 
 func (s *ApiServer) WriteStorageObjects(ctx context.Context, in *api.WriteStorageObjectsRequest) (*api.StorageObjectAcks, error) {
 	userID := ctx.Value(ctxUserIDKey{}).(uuid.UUID).String()
@@ -181,34 +204,17 @@ func (s *ApiServer) WriteStorageObjects(ctx context.Context, in *api.WriteStorag
 		}
 	}
 
-	if in.GetObjects() == nil || len(in.GetObjects()) == 0 {
+	// Empty input → empty output (short-circuit).
+	if len(in.GetObjects()) == 0 {
 		return &api.StorageObjectAcks{}, nil
 	}
 
-	for _, object := range in.GetObjects() {
-		if object.GetCollection() == "" || object.GetKey() == "" || object.GetValue() == "" {
-			return nil, status.Error(codes.InvalidArgument, "Invalid collection or key value supplied. They must be set.")
-		}
-
-		if object.GetPermissionRead() != nil {
-			permissionRead := object.GetPermissionRead().GetValue()
-			if permissionRead < 0 || permissionRead > 2 {
-				return nil, status.Error(codes.InvalidArgument, "Invalid Read permission supplied. It must be either 0, 1 or 2.")
-			}
-		}
-
-		if object.GetPermissionWrite() != nil {
-			permissionWrite := object.GetPermissionWrite().GetValue()
-			if permissionWrite < 0 || permissionWrite > 1 {
-				return nil, status.Error(codes.InvalidArgument, "Invalid Write permission supplied. It must be either 0 or 1.")
-			}
-		}
-
-		if maybeJSON := []byte(object.GetValue()); !json.Valid(maybeJSON) || bytes.TrimSpace(maybeJSON)[0] != byteBracket {
-			return nil, status.Error(codes.InvalidArgument, "Value must be a JSON object.")
-		}
+	// Validate parameters.
+	if err := validateWriteStorageObjects(in.GetObjects()); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
+	// Build write operations.
 	ops := make(StorageOpWrites, 0, len(in.GetObjects()))
 	for _, object := range in.GetObjects() {
 		ops = append(ops, &StorageOpWrite{
@@ -217,6 +223,7 @@ func (s *ApiServer) WriteStorageObjects(ctx context.Context, in *api.WriteStorag
 		})
 	}
 
+	// Execute writes.
 	acks, code, err := StorageWriteObjects(ctx, logger, s.db, s.metrics, s.storageIndex, false, ops)
 	if err != nil {
 		if code == codes.Internal {
@@ -237,6 +244,10 @@ func (s *ApiServer) WriteStorageObjects(ctx context.Context, in *api.WriteStorag
 
 	return acks, nil
 }
+
+// ---------------------------------------------------------------------------
+// DeleteStorageObjects — batch delete of storage objects by collection + key.
+// ---------------------------------------------------------------------------
 
 func (s *ApiServer) DeleteStorageObjects(ctx context.Context, in *api.DeleteStorageObjectsRequest) (*emptypb.Empty, error) {
 	userID := ctx.Value(ctxUserIDKey{}).(uuid.UUID).String()
@@ -265,16 +276,17 @@ func (s *ApiServer) DeleteStorageObjects(ctx context.Context, in *api.DeleteStor
 		}
 	}
 
-	if in.GetObjectIds() == nil || len(in.GetObjectIds()) == 0 {
+	// Empty input → empty output (short-circuit).
+	if len(in.GetObjectIds()) == 0 {
 		return &emptypb.Empty{}, nil
 	}
 
-	for _, objectID := range in.GetObjectIds() {
-		if objectID.GetCollection() == "" || objectID.GetKey() == "" {
-			return nil, status.Error(codes.InvalidArgument, "Invalid collection or key value supplied. They must be set.")
-		}
+	// Validate parameters.
+	if err := validateDeleteStorageObjectIDs(in.GetObjectIds()); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
+	// Build delete operations.
 	ops := make(StorageOpDeletes, 0, len(in.GetObjectIds()))
 	for _, objectID := range in.GetObjectIds() {
 		ops = append(ops, &StorageOpDelete{
@@ -283,6 +295,7 @@ func (s *ApiServer) DeleteStorageObjects(ctx context.Context, in *api.DeleteStor
 		})
 	}
 
+	// Execute deletes.
 	if code, err := StorageDeleteObjects(ctx, logger, s.db, s.storageIndex, false, ops); err != nil {
 		if code == codes.Internal {
 			return nil, status.Error(codes.Internal, "Error deleting storage objects.")

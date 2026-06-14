@@ -36,6 +36,15 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
+// ===========================================================================
+// Interface & types
+// ===========================================================================
+
+// StorageIndex defines the contract for a secondary index over storage objects.
+// Implementations handle indexing, querying and eviction; the API layer
+// (api_storage.go) and the runtime layer interact with storage through this
+// interface so that the underlying engine can be swapped without changing
+// call-sites.
 type StorageIndex interface {
 	Write(ctx context.Context, objects []*api.StorageObject) (creates int, deletes int)
 	Delete(ctx context.Context, objects StorageOpDeletes) (deletes int)
@@ -45,6 +54,8 @@ type StorageIndex interface {
 	RegisterFilters(runtime *Runtime)
 }
 
+// storageIndex holds the configuration and Bluge writer for a single named
+// index (one collection + optional key filter).
 type storageIndex struct {
 	Name           string
 	MaxEntries     int
@@ -56,6 +67,9 @@ type storageIndex struct {
 	Index          *bluge.Writer
 }
 
+// LocalStorageIndex is the in-process implementation of StorageIndex backed by
+// Bluge in-memory indices. It maintains look-up maps by index name and by
+// collection so that writes and deletes can fan-out to all relevant indices.
 type LocalStorageIndex struct {
 	logger                *zap.Logger
 	db                    *sql.DB
@@ -66,6 +80,8 @@ type LocalStorageIndex struct {
 	config                *StorageConfig
 }
 
+// NewLocalStorageIndex creates a LocalStorageIndex with empty index maps.
+// Indices are registered later via CreateIndex (called from runtime init).
 func NewLocalStorageIndex(logger *zap.Logger, db *sql.DB, config *StorageConfig, metrics Metrics) (StorageIndex, error) {
 	si := &LocalStorageIndex{
 		logger:                logger,
@@ -80,6 +96,91 @@ func NewLocalStorageIndex(logger *zap.Logger, db *sql.DB, config *StorageConfig,
 	return si, nil
 }
 
+// ===========================================================================
+// Index management — CreateIndex, RegisterFilters
+// ===========================================================================
+
+// CreateIndex registers a new named secondary index. It validates the
+// configuration, creates a Bluge in-memory writer and adds the index to both
+// the name and collection look-up maps.
+func (si *LocalStorageIndex) CreateIndex(ctx context.Context, name, collection, key string, fields []string, sortableFields []string, maxEntries int, indexOnly bool) error {
+	if name == "" {
+		return errors.New("storage index 'name' must be set")
+	}
+	if collection == "" {
+		return errors.New("storage index 'collection' must be set")
+	}
+	if maxEntries < 1 {
+		return errors.New("storage Index 'max_entries' must be > 0")
+	}
+	if len(fields) < 1 {
+		return errors.New("storage Index 'fields' must contain at least one top level key to index")
+	}
+
+	if _, ok := si.indexByName[name]; ok {
+		return fmt.Errorf("cannot create index: index with name %q already exists", name)
+	}
+
+	idx, err := bluge.OpenWriter(BlugeInMemoryConfig())
+	if err != nil {
+		return err
+	}
+
+	storageIdx := &storageIndex{
+		Name:           name,
+		Collection:     collection,
+		Key:            key,
+		Fields:         fields,
+		SortableFields: sortableFields,
+		MaxEntries:     maxEntries,
+		Index:          idx,
+		IndexOnly:      indexOnly,
+	}
+	si.indexByName[name] = storageIdx
+
+	if indices, ok := si.indicesByCollection[collection]; ok {
+		si.indicesByCollection[collection] = append(indices, storageIdx)
+	} else {
+		si.indicesByCollection[collection] = []*storageIndex{storageIdx}
+	}
+
+	cfgKey := key
+	if key == "" {
+		cfgKey = "*"
+	}
+	si.logger.Info("Initialized storage engine index", zap.Any("configuration", map[string]any{
+		"name":        name,
+		"collection":  collection,
+		"key":         cfgKey,
+		"fields":      fields,
+		"max_entries": maxEntries,
+		"index_only":  indexOnly,
+	}))
+
+	return nil
+}
+
+// RegisterFilters connects runtime-defined filter functions to their
+// corresponding indices (by name). Called once after all indices are created
+// and the runtime is fully initialised.
+func (si *LocalStorageIndex) RegisterFilters(runtime *Runtime) {
+	for name := range si.indexByName {
+		fn := runtime.StorageIndexFilterFunction(name)
+		if fn != nil {
+			si.customFilterFunctions[name] = fn
+		}
+	}
+}
+
+// ===========================================================================
+// Write / Delete — mutate index documents in response to storage changes
+// ===========================================================================
+
+// Write indexes (or removes) storage objects that were written to the database.
+// For each object the matching indices are looked up by collection; custom
+// filter functions may redirect an upsert to a delete. After batching,
+// indices that exceed 110% of their configured max size are evicted by
+// removing the oldest documents (by update_time).
 func (si *LocalStorageIndex) Write(ctx context.Context, objects []*api.StorageObject) (updates int, deletes int) {
 	batches := make(map[*storageIndex]*index.Batch, 0)
 
@@ -194,6 +295,9 @@ func (si *LocalStorageIndex) Write(ctx context.Context, objects []*api.StorageOb
 	return updates, deletes
 }
 
+// Delete removes documents from all indices that cover the given deletes'
+// collections. The underlying database rows are assumed to be deleted
+// already; this method only keeps the secondary indices consistent.
 func (si *LocalStorageIndex) Delete(ctx context.Context, objects StorageOpDeletes) (deletes int) {
 	batches := make(map[*storageIndex]*index.Batch, 0)
 
@@ -227,6 +331,12 @@ func (si *LocalStorageIndex) Delete(ctx context.Context, objects StorageOpDelete
 	return deletes
 }
 
+// ===========================================================================
+// List — query an index and return a page of storage objects + cursor
+// ===========================================================================
+
+// indexListCursor is the internal cursor state encoded into the opaque
+// pagination string returned to callers.
 type indexListCursor struct {
 	Query  string
 	Offset int
@@ -234,6 +344,13 @@ type indexListCursor struct {
 	Order  []string
 }
 
+// List queries the named index and returns a page of storage objects together
+// with an opaque cursor for the next page.
+//
+// When the index was created with indexOnly=true the objects are served
+// directly from the index (no database round-trip). Otherwise the index
+// results are used to build a batch-read from the database, and the returned
+// objects are re-ordered to match the index ranking.
 func (si *LocalStorageIndex) List(ctx context.Context, callerID uuid.UUID, indexName, query string, limit int, order []string, cursor string) (*api.StorageObjects, string, error) {
 	idx, found := si.indexByName[indexName]
 	if !found {
@@ -248,19 +365,12 @@ func (si *LocalStorageIndex) List(ctx context.Context, callerID uuid.UUID, index
 		query = "*"
 	}
 
-	var idxCursor *indexListCursor
-	if cursor != "" {
-		idxCursor = &indexListCursor{}
-		cb, err := base64.RawURLEncoding.DecodeString(cursor)
-		if err != nil {
-			si.logger.Error("Could not base64 decode notification cursor.", zap.String("cursor", cursor))
-			return nil, "", errors.New("invalid cursor")
-		}
-		if err := gob.NewDecoder(bytes.NewReader(cb)).Decode(idxCursor); err != nil {
-			si.logger.Error("Could not decode notification cursor.", zap.String("cursor", cursor))
-			return nil, "", errors.New("invalid cursor")
-		}
-
+	// --- cursor decode -------------------------------------------------------
+	idxCursor, err := decodeIndexListCursor(cursor)
+	if err != nil {
+		return nil, "", err
+	}
+	if idxCursor != nil {
 		if query != idxCursor.Query {
 			return nil, "", fmt.Errorf("invalid cursor: query mismatch")
 		}
@@ -272,6 +382,7 @@ func (si *LocalStorageIndex) List(ctx context.Context, callerID uuid.UUID, index
 		}
 	}
 
+	// --- query execution -----------------------------------------------------
 	parsedQuery, err := ParseQueryString(query)
 	if err != nil {
 		return nil, "", err
@@ -307,6 +418,7 @@ func (si *LocalStorageIndex) List(ctx context.Context, callerID uuid.UUID, index
 		return nil, "", err
 	}
 
+	// --- pagination cursor ---------------------------------------------------
 	var newCursor string
 	if len(indexResults) > limit {
 		indexResults = indexResults[:len(indexResults)-1]
@@ -314,47 +426,99 @@ func (si *LocalStorageIndex) List(ctx context.Context, callerID uuid.UUID, index
 		if idxCursor != nil {
 			offset = idxCursor.Offset
 		}
-		newIdxCursor := &indexListCursor{
-			Query:  query,
-			Offset: offset + limit,
-			Limit:  limit,
-			Order:  order,
-		}
-		cursorBuf := new(bytes.Buffer)
-		if err := gob.NewEncoder(cursorBuf).Encode(newIdxCursor); err != nil {
+		newCursor, err = encodeIndexListCursor(query, offset+limit, limit, order)
+		if err != nil {
 			si.logger.Error("Failed to create new cursor.", zap.Error(err))
 			return nil, "", err
 		}
-		newCursor = base64.RawURLEncoding.EncodeToString(cursorBuf.Bytes())
 	}
 
+	// --- empty result short-circuit ------------------------------------------
 	if len(indexResults) == 0 {
 		return &api.StorageObjects{Objects: []*api.StorageObject{}}, "", nil
 	}
 
+	// --- response assembly ---------------------------------------------------
 	if !si.config.DisableIndexOnly && idx.IndexOnly {
-		objects := make([]*api.StorageObject, 0, len(indexResults))
-		for _, idxResult := range indexResults {
-			if callerID != uuid.Nil && !(idxResult.Read == 2 || idxResult.UserID == callerID.String()) {
-				continue
-			}
-
-			objects = append(objects, &api.StorageObject{
-				Collection:      idxResult.Collection,
-				Key:             idxResult.Key,
-				UserId:          idxResult.UserID,
-				Value:           idxResult.Value,
-				Version:         idxResult.Version,
-				PermissionRead:  idxResult.Read,
-				PermissionWrite: idxResult.Write,
-				CreateTime:      timestamppb.New(idxResult.CreateTime),
-				UpdateTime:      timestamppb.New(idxResult.UpdateTime),
-			})
-		}
-
-		return &api.StorageObjects{Objects: objects}, newCursor, nil
+		return si.listBuildIndexOnlyResponse(callerID, indexResults), newCursor, nil
 	}
 
+	objects, err := si.listBuildDBResponse(ctx, callerID, indexResults)
+	if err != nil {
+		return nil, "", err
+	}
+
+	return objects, newCursor, nil
+}
+
+// ===========================================================================
+// List helpers — cursor codec and response builders
+// ===========================================================================
+
+// decodeIndexListCursor decodes a base64+gob encoded indexListCursor.
+// Returns (nil, nil) when the cursor string is empty.
+func decodeIndexListCursor(cursor string) (*indexListCursor, error) {
+	if cursor == "" {
+		return nil, nil
+	}
+	c := &indexListCursor{}
+	cb, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return nil, errors.New("invalid cursor")
+	}
+	if err := gob.NewDecoder(bytes.NewReader(cb)).Decode(c); err != nil {
+		return nil, errors.New("invalid cursor")
+	}
+	return c, nil
+}
+
+// encodeIndexListCursor encodes pagination state into an opaque cursor string.
+func encodeIndexListCursor(query string, offset, limit int, order []string) (string, error) {
+	c := &indexListCursor{
+		Query:  query,
+		Offset: offset,
+		Limit:  limit,
+		Order:  order,
+	}
+	buf := new(bytes.Buffer)
+	if err := gob.NewEncoder(buf).Encode(c); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf.Bytes()), nil
+}
+
+// listBuildIndexOnlyResponse assembles a StorageObjects response from index
+// results without a database round-trip. Applies the public-read permission
+// filter: when callerID is not Nil only documents with Read==2 or owned by
+// the caller are included.
+func (si *LocalStorageIndex) listBuildIndexOnlyResponse(callerID uuid.UUID, indexResults []*indexResult) *api.StorageObjects {
+	objects := make([]*api.StorageObject, 0, len(indexResults))
+	for _, idxResult := range indexResults {
+		if callerID != uuid.Nil && !(idxResult.Read == 2 || idxResult.UserID == callerID.String()) {
+			continue
+		}
+
+		objects = append(objects, &api.StorageObject{
+			Collection:      idxResult.Collection,
+			Key:             idxResult.Key,
+			UserId:          idxResult.UserID,
+			Value:           idxResult.Value,
+			Version:         idxResult.Version,
+			PermissionRead:  idxResult.Read,
+			PermissionWrite: idxResult.Write,
+			CreateTime:      timestamppb.New(idxResult.CreateTime),
+			UpdateTime:      timestamppb.New(idxResult.UpdateTime),
+		})
+	}
+
+	return &api.StorageObjects{Objects: objects}
+}
+
+// listBuildDBResponse fetches the indexed objects from the database and
+// re-orders them to match the index ranking. Objects whose version in the
+// database differs from the index are transparently re-indexed so that
+// subsequent queries see up-to-date data.
+func (si *LocalStorageIndex) listBuildDBResponse(ctx context.Context, callerID uuid.UUID, indexResults []*indexResult) (*api.StorageObjects, error) {
 	storageReads := make([]*api.ReadStorageObjectId, 0, len(indexResults))
 	for _, idxResult := range indexResults {
 		storageReads = append(storageReads, &api.ReadStorageObjectId{
@@ -366,13 +530,13 @@ func (si *LocalStorageIndex) List(ctx context.Context, callerID uuid.UUID, index
 
 	objects, err := StorageReadObjects(ctx, si.logger, si.db, callerID, storageReads)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 
-	// Sort the objects read from the db according to the results from the index as StorageReadObjects does not guarantee ordering of the results
+	// Sort the objects read from the db according to the results from the index
+	// as StorageReadObjects does not guarantee ordering of the results.
 	objectIdToIdx := make(map[string]int, len(objects.Objects))
 	for i, o := range objects.Objects {
-		// Map storage object to its current index.
 		objectIdToIdx[string(si.storageIndexDocumentId(o.Collection, o.Key, o.UserId))] = i
 	}
 
@@ -396,9 +560,15 @@ func (si *LocalStorageIndex) List(ctx context.Context, callerID uuid.UUID, index
 
 	objects.Objects = sortedObjects
 
-	return objects, newCursor, nil
+	return objects, nil
 }
 
+// ===========================================================================
+// Load — populate indices from the database at startup
+// ===========================================================================
+
+// Load iterates over every registered index and populates it from the
+// database. Called once during server startup.
 func (si *LocalStorageIndex) Load(ctx context.Context) error {
 	var rangeError error
 	for _, idx := range si.indexByName {
@@ -414,6 +584,9 @@ func (si *LocalStorageIndex) Load(ctx context.Context) error {
 	return rangeError
 }
 
+// load pages through the storage table for a single index's collection (and
+// optionally key) and inserts matching documents into the Bluge index,
+// respecting the MaxEntries cap and any custom filter function.
 func (si *LocalStorageIndex) load(ctx context.Context, idx *storageIndex) error {
 	query := `
 SELECT user_id, key, version, value, read, write, create_time, update_time
@@ -530,6 +703,14 @@ LIMIT $2`
 	return nil
 }
 
+// ===========================================================================
+// Document mapping — convert storage objects into Bluge documents
+// ===========================================================================
+
+// mapIndexStorageFields creates a Bluge document from a storage object's
+// fields. When the index has a field filter only the listed top-level keys
+// from the JSON value are stored. Returns (nil, nil) when the filtered value
+// is empty (object should not be indexed).
 func (si *LocalStorageIndex) mapIndexStorageFields(userID, collection, key, version, value string, read, write int32, createTime, updateTime time.Time, filters []string, sortFilters []string, indexOnly bool) (*bluge.Document, error) {
 	if collection == "" || key == "" || userID == "" {
 		return nil, errors.New("insufficient fields to create index document id")
@@ -582,6 +763,13 @@ func (si *LocalStorageIndex) mapIndexStorageFields(userID, collection, key, vers
 	return rv, nil
 }
 
+// ===========================================================================
+// Search result helpers — decode Bluge results into Go types
+// ===========================================================================
+
+// indexResult holds the stored fields extracted from a single Bluge search
+// hit. Used as the intermediate representation between the index layer and
+// the response builders.
 type indexResult struct {
 	Collection string
 	Key        string
@@ -594,6 +782,8 @@ type indexResult struct {
 	UpdateTime time.Time
 }
 
+// queryMatchesToStorageIndexResults decodes all stored fields from a Bluge
+// search result iterator into a slice of indexResult.
 func (si *LocalStorageIndex) queryMatchesToStorageIndexResults(dmi search.DocumentMatchIterator) ([]*indexResult, error) {
 	idxResults := make([]*indexResult, 0)
 	next, err := dmi.Next()
@@ -654,6 +844,8 @@ func (si *LocalStorageIndex) queryMatchesToStorageIndexResults(dmi search.Docume
 	return idxResults, nil
 }
 
+// queryMatchesToDocumentIds extracts the "_id" field from each search hit.
+// Used by the eviction path in Write to identify documents to delete.
 func (si *LocalStorageIndex) queryMatchesToDocumentIds(dmi search.DocumentMatchIterator) ([]string, error) {
 	next, err := dmi.Next()
 	ids := make([]string, 0)
@@ -673,72 +865,12 @@ func (si *LocalStorageIndex) queryMatchesToDocumentIds(dmi search.DocumentMatchI
 	return ids, nil
 }
 
-func (si *LocalStorageIndex) CreateIndex(ctx context.Context, name, collection, key string, fields []string, sortableFields []string, maxEntries int, indexOnly bool) error {
-	if name == "" {
-		return errors.New("storage index 'name' must be set")
-	}
-	if collection == "" {
-		return errors.New("storage index 'collection' must be set")
-	}
-	if maxEntries < 1 {
-		return errors.New("storage Index 'max_entries' must be > 0")
-	}
-	if len(fields) < 1 {
-		return errors.New("storage Index 'fields' must contain at least one top level key to index")
-	}
+// ===========================================================================
+// Internal helpers
+// ===========================================================================
 
-	if _, ok := si.indexByName[name]; ok {
-		return fmt.Errorf("cannot create index: index with name %q already exists", name)
-	}
-
-	idx, err := bluge.OpenWriter(BlugeInMemoryConfig())
-	if err != nil {
-		return err
-	}
-
-	storageIdx := &storageIndex{
-		Name:           name,
-		Collection:     collection,
-		Key:            key,
-		Fields:         fields,
-		SortableFields: sortableFields,
-		MaxEntries:     maxEntries,
-		Index:          idx,
-		IndexOnly:      indexOnly,
-	}
-	si.indexByName[name] = storageIdx
-
-	if indices, ok := si.indicesByCollection[collection]; ok {
-		si.indicesByCollection[collection] = append(indices, storageIdx)
-	} else {
-		si.indicesByCollection[collection] = []*storageIndex{storageIdx}
-	}
-
-	cfgKey := key
-	if key == "" {
-		cfgKey = "*"
-	}
-	si.logger.Info("Initialized storage engine index", zap.Any("configuration", map[string]any{
-		"name":        name,
-		"collection":  collection,
-		"key":         cfgKey,
-		"fields":      fields,
-		"max_entries": maxEntries,
-		"index_only":  indexOnly,
-	}))
-
-	return nil
-}
-
-func (si *LocalStorageIndex) RegisterFilters(runtime *Runtime) {
-	for name := range si.indexByName {
-		fn := runtime.StorageIndexFilterFunction(name)
-		if fn != nil {
-			si.customFilterFunctions[name] = fn
-		}
-	}
-}
-
+// storageIndexDocumentId builds the deterministic document ID used to
+// identify a storage object within a Bluge index: "collection.key.userID".
 func (si *LocalStorageIndex) storageIndexDocumentId(collection, key, userID string) bluge.Identifier {
 	id := fmt.Sprintf("%s.%s.%s", collection, key, userID)
 
